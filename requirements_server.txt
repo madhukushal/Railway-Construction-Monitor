@@ -1,0 +1,21 @@
+# Railway Monitor Backend — Python dependencies
+# Install: pip install -r requirements_server.txt
+# Then run: python server.py
+
+# Core ML
+torch>=2.0.0
+torchvision>=0.15.0
+
+# Grounding DINO (via HuggingFace Transformers)
+transformers>=4.40.0
+huggingface_hub>=0.22.0
+
+# Image processing
+Pillow>=10.0.0
+numpy>=1.24.0
+
+# API server
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.0.0
+python-multipart>=0.0.9

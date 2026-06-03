@@ -1,0 +1,937 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Railway Construction Monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#08090d; --bg2:#0f1117; --bg3:#141821; --bg4:#1a1f2e;
+  --border:#1e2333; --border2:#252c3d;
+  --text:#e4e8f0; --text2:#8892a4; --text3:#505a6e;
+  --green:#22c55e; --green-dim:#22c55e30;
+  --blue:#3b82f6;  --blue-dim:#3b82f630;
+  --amber:#f59e0b; --amber-dim:#f59e0b30;
+  --cyan:#06b6d4;  --cyan-dim:#06b6d430;
+  --red:#ef4444;   --red-dim:#ef444430;
+  --purple:#a78bfa;--purple-dim:#a78bfa30;
+  --map-bg:#b8a472;
+  --fn: 'IBM Plex Sans', sans-serif;
+  --fm: 'IBM Plex Mono', monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box;}
+html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:var(--fn);}
+body{display:grid;grid-template-rows:44px 1fr 128px 50px;grid-template-columns:1fr;}
+
+/* ══ HEADER ══════════════════════════════════════════════ */
+#hdr{
+  grid-row:1;display:flex;align-items:center;gap:14px;
+  background:var(--bg2);border-bottom:1px solid var(--border);
+  padding:0 18px;
+}
+#hdr-title{font-size:14px;font-weight:700;letter-spacing:-.01em;color:var(--text);}
+#hdr-sub{font-size:11px;color:var(--text3);font-family:var(--fm);}
+.hdr-sep{flex:1;}
+#server-badge{
+  display:flex;align-items:center;gap:6px;
+  font-size:11px;font-family:var(--fm);
+  padding:4px 10px;border-radius:4px;
+  border:1px solid var(--border2);background:var(--bg3);
+  cursor:pointer;transition:border-color .2s;
+}
+#server-badge:hover{border-color:var(--blue);}
+#srv-dot{width:7px;height:7px;border-radius:50%;background:var(--text3);transition:background .3s;}
+#srv-dot.ok{background:var(--green);box-shadow:0 0 6px var(--green);}
+#srv-dot.err{background:var(--red);}
+.hdr-pill{
+  font-size:10px;font-family:var(--fm);padding:3px 8px;
+  border-radius:3px;border:1px solid var(--border2);
+  background:var(--bg3);color:var(--text2);
+}
+#mode-badge{font-size:10px;font-family:var(--fm);padding:3px 8px;
+  border-radius:3px;border:1px solid;background:transparent;}
+
+/* ══ MAIN PANELS ═════════════════════════════════════════ */
+#panels{grid-row:2;display:flex;overflow:hidden;}
+
+/* ── MAP ── */
+#map-pnl{
+  width:50%;position:relative;overflow:hidden;
+  background:var(--map-bg);flex-shrink:0;
+}
+#map-cv{width:100%;height:100%;display:block;}
+#legend{
+  position:absolute;top:10px;left:10px;
+  background:rgba(255,255,255,.93);
+  border:1px solid #bbb;border-radius:5px;
+  padding:8px 12px;z-index:10;
+  font-size:11.5px;color:#111;
+  box-shadow:0 2px 8px rgba(0,0,0,.18);
+  min-width:172px;
+}
+#legend strong{display:block;margin-bottom:5px;font-size:12.5px;font-weight:700;}
+.lrow{display:flex;align-items:center;gap:6px;margin:3px 0;}
+.lsw{width:15px;height:12px;border-radius:2px;border:2px solid;flex-shrink:0;}
+#map-close{
+  position:absolute;top:10px;right:10px;
+  background:rgba(255,255,255,.9);border:1px solid #ccc;
+  border-radius:4px;padding:3px 7px;cursor:pointer;
+  font-size:14px;z-index:10;color:#333;
+}
+#north{
+  position:absolute;bottom:14px;left:10px;z-index:10;
+  background:rgba(255,255,255,.9);border:1px solid #999;
+  border-radius:50%;width:28px;height:28px;
+  display:flex;align-items:center;justify-content:center;
+  font-weight:700;font-size:12px;color:#000;
+}
+#map-cat-pills{
+  position:absolute;bottom:50px;left:10px;right:10px;
+  display:flex;flex-wrap:wrap;gap:4px;z-index:10;pointer-events:none;
+}
+.mcp{font-size:10px;padding:2px 7px;border-radius:10px;
+  color:#fff;font-weight:600;border:1px solid;background:rgba(0,0,0,.5);}
+
+/* ── VIDEO ── */
+#vid-pnl{flex:1;display:flex;flex-direction:column;background:#000;position:relative;}
+#meta-bar{
+  background:#060607;color:#9aabb8;
+  padding:5px 12px;font-size:10px;font-family:var(--fm);
+  display:flex;gap:14px;flex-wrap:wrap;align-items:center;
+  border-bottom:1px solid #111;flex-shrink:0;
+}
+#vid-wrap{flex:1;position:relative;overflow:hidden;background:#111;}
+#main-vid{width:100%;height:100%;object-fit:cover;display:block;}
+#det-cv{
+  position:absolute;top:0;left:0;
+  width:100%;height:100%;pointer-events:none;
+}
+#vid-title{
+  position:absolute;top:0;left:0;right:0;
+  background:linear-gradient(rgba(0,0,0,.7),transparent);
+  color:#fff;text-align:center;font-size:13.5px;font-weight:500;
+  padding:8px 8px 16px;pointer-events:none;z-index:5;
+}
+#ir-logo{
+  position:absolute;top:38px;left:14px;z-index:6;
+  width:40px;height:40px;border-radius:50%;
+  background:#cc0000;border:2px solid #fff;
+  display:flex;align-items:center;justify-content:center;
+  font-size:10px;font-weight:700;color:#fff;line-height:1.1;text-align:center;
+}
+#analyzing{
+  position:absolute;top:8px;right:10px;z-index:8;
+  background:rgba(59,130,246,.9);color:#fff;
+  padding:3px 10px;border-radius:4px;font-size:10.5px;
+  font-family:var(--fm);display:none;
+}
+#frame-badge{
+  position:absolute;bottom:6px;right:8px;z-index:6;
+  background:rgba(0,0,0,.65);color:#ccc;
+  padding:2px 8px;border-radius:3px;font-size:10.5px;font-family:var(--fm);
+}
+#pos-bar{
+  position:absolute;bottom:0;left:50%;transform:translateX(-50%);
+  width:4px;height:34px;background:#cc1111;z-index:6;display:none;
+}
+#load-ov{
+  position:absolute;inset:0;background:#05060a;z-index:20;
+  display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:10px;
+}
+#load-ov h2{font-size:15px;color:#8892a4;font-weight:500;}
+#load-ov p{font-size:11px;color:#3a4356;}
+#load-btn{
+  background:var(--blue);color:#fff;border:none;
+  padding:9px 22px;border-radius:5px;font-size:13px;cursor:pointer;
+  font-family:var(--fn);
+}
+#vid-file{display:none;}
+#det-strip{
+  background:#07080d;padding:4px 10px;
+  display:flex;gap:8px;flex-wrap:wrap;align-items:center;
+  border-top:1px solid #111;flex-shrink:0;min-height:26px;
+}
+.dsi{display:flex;align-items:center;gap:4px;font-size:10.5px;color:#8892a4;font-family:var(--fm);}
+.dsi-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;}
+#more-vids{background:#06070b;color:#2a3040;text-align:center;
+  padding:5px;font-size:10px;letter-spacing:.1em;border-top:1px solid #111;flex-shrink:0;}
+
+/* ══ INFO BAR ════════════════════════════════════════════ */
+#info-bar{
+  grid-row:3;display:flex;
+  background:var(--bg2);border-top:1px solid var(--border);
+  overflow:hidden;
+}
+
+/* ── PHASE SECTION ── */
+#phase-sec{
+  width:50%;padding:10px 14px;border-right:1px solid var(--border);
+  display:flex;flex-direction:column;gap:6px;overflow:hidden;
+}
+.sec-label{font-size:9px;font-family:var(--fm);letter-spacing:.12em;
+  text-transform:uppercase;color:var(--text3);margin-bottom:2px;}
+#phase-steps{display:flex;gap:4px;align-items:center;flex-wrap:nowrap;}
+.ps{
+  flex:1;min-width:0;
+  display:flex;align-items:center;gap:4px;
+  padding:5px 7px;border-radius:5px;
+  border:1px solid var(--border2);background:var(--bg3);
+  font-size:10px;font-family:var(--fn);color:var(--text3);
+  transition:all .3s;position:relative;overflow:hidden;
+}
+.ps.done{color:var(--text2);border-color:var(--border2);}
+.ps.done::after{content:'✓';margin-left:auto;color:var(--green);font-size:9px;}
+.ps.active{color:#fff;font-weight:600;border-color:currentColor;}
+.ps-num{font-size:9px;font-family:var(--fm);font-weight:600;
+  width:16px;height:16px;border-radius:3px;
+  display:flex;align-items:center;justify-content:center;
+  background:currentColor;color:#000;flex-shrink:0;}
+.ps-name{font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.ps-arr{color:var(--text3);font-size:10px;flex-shrink:0;}
+#phase-conf-row{display:flex;align-items:center;gap:8px;}
+#phase-conf-bar-wrap{flex:1;background:var(--bg4);border-radius:3px;height:5px;overflow:hidden;}
+#phase-conf-bar{height:100%;border-radius:3px;width:0%;transition:width .5s;}
+#phase-conf-pct{font-size:10px;font-family:var(--fm);color:var(--text2);min-width:32px;text-align:right;}
+#phase-score-row{display:flex;gap:4px;}
+.psc{
+  flex:1;min-width:0;text-align:center;
+  padding:2px 3px;border-radius:3px;
+  font-size:9px;font-family:var(--fm);
+  background:var(--bg4);color:var(--text3);
+  border:1px solid transparent;transition:all .3s;
+}
+.psc.best{color:#fff;border-color:currentColor;background:var(--bg3);}
+
+/* ── ACCURACY SECTION ── */
+#acc-sec{
+  flex:1;padding:10px 14px;
+  display:flex;flex-direction:column;gap:5px;overflow:hidden;
+}
+#acc-top{display:flex;gap:12px;align-items:flex-end;}
+.acc-kpi{display:flex;flex-direction:column;gap:1px;}
+.acc-kpi-val{font-size:20px;font-weight:700;font-family:var(--fm);line-height:1;}
+.acc-kpi-lbl{font-size:9px;color:var(--text3);letter-spacing:.08em;text-transform:uppercase;}
+.acc-sep{width:1px;background:var(--border);align-self:stretch;margin:0 2px;}
+.acc-stat{display:flex;flex-direction:column;gap:1px;}
+.acc-stat-val{font-size:12px;font-family:var(--fm);color:var(--text2);}
+.acc-stat-lbl{font-size:9px;color:var(--text3);}
+#acc-cats{display:flex;flex-direction:column;gap:3px;flex:1;overflow:hidden;}
+.acr{display:flex;align-items:center;gap:6px;}
+.acr-name{font-size:9px;font-family:var(--fm);color:var(--text2);width:90px;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.acr-track{flex:1;background:var(--bg4);border-radius:2px;height:5px;overflow:hidden;}
+.acr-fill{height:100%;border-radius:2px;transition:width .5s;}
+.acr-pct{font-size:9px;font-family:var(--fm);color:var(--text3);width:32px;text-align:right;flex-shrink:0;}
+#hist-row{display:flex;align-items:flex-end;gap:1px;height:22px;margin-top:2px;}
+.hist-bar{flex:1;background:var(--blue-dim);border-radius:2px 2px 0 0;
+  border:1px solid var(--blue);min-height:2px;transition:height .4s;}
+#hist-labels{display:flex;justify-content:space-between;font-size:8px;
+  font-family:var(--fm);color:var(--text3);}
+
+/* ══ CONTROLS ════════════════════════════════════════════ */
+#ctrl{
+  grid-row:4;display:flex;align-items:center;gap:10px;
+  background:#fff;border-top:1px solid #ddd;padding:0 14px;
+}
+.cbtn{
+  display:flex;align-items:center;gap:5px;
+  background:var(--blue);color:#fff;border:none;
+  padding:6px 15px;border-radius:4px;font-size:12.5px;
+  cursor:pointer;white-space:nowrap;font-family:var(--fn);
+  transition:background .15s;
+}
+.cbtn:hover{background:#1d4ed8;}
+.cbtn.gray{background:#6b7280;}
+.cbtn.gray:hover{background:#4b5563;}
+#thr-row{display:flex;align-items:center;gap:6px;}
+.thr-lbl{font-size:10px;color:#666;white-space:nowrap;font-family:var(--fm);}
+input[type=range].thr{width:60px;height:2px;accent-color:var(--blue);cursor:pointer;}
+#scrubber{flex:1;height:3px;accent-color:var(--blue);cursor:pointer;}
+#fc{font-size:11px;color:#555;white-space:nowrap;min-width:140px;
+  text-align:right;font-family:var(--fm);}
+</style>
+</head>
+<body>
+
+<!-- ══ HEADER ══════════════════════════════════════════════ -->
+<header id="hdr">
+  <div>
+    <div id="hdr-title">🚂 Railway Construction Monitor</div>
+    <div id="hdr-sub">Deoband → Roorkee · Grounding DINO v2</div>
+  </div>
+  <div class="hdr-sep"></div>
+  <div id="server-badge" onclick="checkServer()" title="Click to retry">
+    <div id="srv-dot"></div>
+    <span id="srv-label">Connecting…</span>
+  </div>
+  <div class="hdr-pill" id="model-pill">DINO-Base</div>
+  <div id="mode-badge" style="border-color:#6b7280;color:#6b7280;">Initializing</div>
+</header>
+
+<!-- ══ MAIN PANELS ═════════════════════════════════════════ -->
+<div id="panels">
+
+  <!-- MAP -->
+  <div id="map-pnl">
+    <div id="legend">
+      <strong>Legend</strong>
+      <div class="lrow"><div class="lsw" style="border-color:#2563EB;background:#2563EB22"></div><span>Track</span></div>
+      <div class="lrow"><div class="lsw" style="border-color:#F59E0B;background:#F59E0B22"></div><span>Groundwork Progress</span></div>
+      <div class="lrow"><div class="lsw" style="border-color:#22C55E;background:#22C55E22"></div><span>Groundwork Completed</span></div>
+      <div class="lrow"><span style="color:#cc1111;font-size:18px;line-height:1">↑</span><span>Current Position</span></div>
+    </div>
+    <button id="map-close">⛶</button>
+    <canvas id="map-cv"></canvas>
+    <div id="north">N</div>
+    <div id="map-cat-pills"></div>
+  </div>
+
+  <!-- VIDEO -->
+  <div id="vid-pnl">
+    <div id="meta-bar">
+      <span id="meta-ll">latitude: 29.746667 | longitude: 77.720605</span>
+      <span>Height: 60 Meter</span>
+      <span>Speed: 25 Kmh</span>
+      <span>Survey Date: 7 FEBRUARY 2024</span>
+      <span>Time: 9 AM TO 6 PM</span>
+    </div>
+    <div id="vid-wrap">
+      <div id="load-ov">
+        <h2>Railway Construction Monitor</h2>
+        <p>Load your drone survey video to begin Grounding DINO analysis</p>
+        <button id="load-btn">▶ Load Video</button>
+        <p>MP4 · MOV · AVI supported</p>
+        <input type="file" id="vid-file" accept="video/*">
+      </div>
+      <div id="vid-title">Monitoring of Deoband to Roorkee Railway Line</div>
+      <div id="ir-logo">I<br>R</div>
+      <video id="main-vid" playsinline></video>
+      <canvas id="det-cv"></canvas>
+      <div id="analyzing">⟳ Analyzing…</div>
+      <div id="frame-badge">Frame: 0</div>
+      <div id="pos-bar"></div>
+    </div>
+    <div id="det-strip"><span style="font-size:10px;color:#2a3040;font-family:var(--fm)">Load video to begin detection</span></div>
+    <div id="more-vids">MORE VIDEOS</div>
+  </div>
+</div>
+
+<!-- ══ INFO BAR ════════════════════════════════════════════ -->
+<div id="info-bar">
+
+  <!-- PHASE SECTION -->
+  <div id="phase-sec">
+    <div class="sec-label">Construction Phase</div>
+    <div id="phase-steps">
+      <div class="ps" id="ps1" style="color:#6b7280">
+        <div class="ps-num">1</div><div class="ps-name">Survey</div>
+      </div>
+      <div class="ps-arr">›</div>
+      <div class="ps" id="ps2" style="color:#f59e0b">
+        <div class="ps-num">2</div><div class="ps-name">Earthworks</div>
+      </div>
+      <div class="ps-arr">›</div>
+      <div class="ps" id="ps3" style="color:#06b6d4">
+        <div class="ps-num">3</div><div class="ps-name">Ballasting</div>
+      </div>
+      <div class="ps-arr">›</div>
+      <div class="ps" id="ps4" style="color:#3b82f6">
+        <div class="ps-num">4</div><div class="ps-name">Track Laying</div>
+      </div>
+      <div class="ps-arr">›</div>
+      <div class="ps" id="ps5" style="color:#22c55e">
+        <div class="ps-num">5</div><div class="ps-name">Complete</div>
+      </div>
+    </div>
+    <div id="phase-conf-row">
+      <div class="sec-label" style="margin:0;white-space:nowrap">Phase certainty</div>
+      <div id="phase-conf-bar-wrap"><div id="phase-conf-bar"></div></div>
+      <div id="phase-conf-pct">—</div>
+    </div>
+    <div id="phase-score-row">
+      <div class="psc" id="psc1" style="color:#6b7280">P1: —</div>
+      <div class="psc" id="psc2" style="color:#f59e0b">P2: —</div>
+      <div class="psc" id="psc3" style="color:#06b6d4">P3: —</div>
+      <div class="psc" id="psc4" style="color:#3b82f6">P4: —</div>
+      <div class="psc" id="psc5" style="color:#22c55e">P5: —</div>
+    </div>
+  </div>
+
+  <!-- ACCURACY SECTION -->
+  <div id="acc-sec">
+    <div class="sec-label">Model Accuracy & Metrics</div>
+    <div id="acc-top">
+      <div class="acc-kpi">
+        <div class="acc-kpi-val" id="avg-conf" style="color:var(--green)">—</div>
+        <div class="acc-kpi-lbl">Avg Confidence</div>
+      </div>
+      <div class="acc-sep"></div>
+      <div class="acc-stat"><div class="acc-stat-val" id="det-count">—</div><div class="acc-stat-lbl">Detections</div></div>
+      <div class="acc-stat"><div class="acc-stat-val" id="infer-ms" style="color:var(--amber)">—</div><div class="acc-stat-lbl">Inference</div></div>
+      <div class="acc-stat"><div class="acc-stat-val" id="device-lbl" style="color:var(--cyan)">—</div><div class="acc-stat-lbl">Device</div></div>
+      <div class="acc-sep"></div>
+      <div style="flex:1">
+        <div class="sec-label" style="margin-bottom:3px">Confidence Histogram</div>
+        <div id="hist-row"></div>
+        <div id="hist-labels"><span>0.3</span><span>0.6</span><span>0.9</span></div>
+      </div>
+    </div>
+    <div id="acc-cats"></div>
+  </div>
+</div>
+
+<!-- ══ CONTROLS ════════════════════════════════════════════ -->
+<div id="ctrl">
+  <button class="cbtn" id="play-btn" onclick="togglePlay()">▶ Play</button>
+  <button class="cbtn gray" onclick="doReset()">↺ Reset</button>
+  <div id="thr-row">
+    <span class="thr-lbl">Box</span>
+    <input type="range" class="thr" id="box-thr" min="10" max="80" value="30"
+           oninput="document.getElementById('box-val').textContent=this.value/100">
+    <span class="thr-lbl" id="box-val">0.30</span>
+    <span class="thr-lbl" style="margin-left:6px">Text</span>
+    <input type="range" class="thr" id="txt-thr" min="10" max="70" value="25"
+           oninput="document.getElementById('txt-val').textContent=this.value/100">
+    <span class="thr-lbl" id="txt-val">0.25</span>
+  </div>
+  <input type="range" id="scrubber" min="0" max="10000" value="0"
+         oninput="onScrub(this.value)" onchange="onScrubEnd()">
+  <span id="fc">Frame: 0 / 0</span>
+</div>
+
+<script>
+// ═══════════════════════════════════════════════════════════
+// CONSTANTS
+// ═══════════════════════════════════════════════════════════
+const BACKEND   = 'http://localhost:8000';
+const VID_FPS   = 30;
+const DET_EVERY = 1.5;   // seconds between detections during playback
+
+const CAT_CLR = {
+  'railway track': {s:'#22c55e', f:'rgba(34,197,94,.18)'},
+  'ballast':       {s:'#06b6d4', f:'rgba(6,182,212,.18)'},
+  'sleepers':      {s:'#3b82f6', f:'rgba(59,130,246,.18)'},
+  'ground work':   {s:'#a78bfa', f:'rgba(167,139,250,.18)'},
+  'embankment':    {s:'#f59e0b', f:'rgba(245,158,11,.18)'},
+  'vegetation':    {s:'#84cc16', f:'rgba(132,204,22,.18)'},
+  'machinery':     {s:'#ef4444', f:'rgba(239,68,68,.18)'},
+  'workers':       {s:'#fbbf24', f:'rgba(251,191,36,.18)'},
+  '_default':      {s:'#a78bfa', f:'rgba(167,139,250,.18)'},
+};
+
+const PHASE_COLORS = {1:'#6b7280', 2:'#f59e0b', 3:'#06b6d4', 4:'#3b82f6', 5:'#22c55e'};
+
+// ═══════════════════════════════════════════════════════════
+// STATE
+// ═══════════════════════════════════════════════════════════
+let vid, mapCv, mapCtx, detCv, detCtx;
+let totalFrames=0, curFrame=0;
+let isPlaying=false, isDetecting=false;
+let detections=[], lastDetTime=-999, animId=null;
+let serverOk=false;
+let lastMetrics=null, lastPhase=null;
+let histInit=false;
+
+// ═══════════════════════════════════════════════════════════
+// INIT
+// ═══════════════════════════════════════════════════════════
+window.addEventListener('load', () => {
+  vid    = document.getElementById('main-vid');
+  mapCv  = document.getElementById('map-cv');
+  detCv  = document.getElementById('det-cv');
+  mapCtx = mapCv.getContext('2d');
+  detCtx = detCv.getContext('2d');
+
+  document.getElementById('vid-file').addEventListener('change', loadVid);
+  document.getElementById('load-btn').addEventListener('click',
+    () => document.getElementById('vid-file').click());
+  vid.addEventListener('loadedmetadata', onVidMeta);
+  vid.addEventListener('ended', () => { isPlaying=false; updatePlayBtn(); });
+
+  function resize() {
+    const mp = document.getElementById('map-pnl');
+    mapCv.width = mp.offsetWidth; mapCv.height = mp.offsetHeight;
+    sizeDetCv(); drawMap();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+  buildHistogram([]);
+  checkServer();
+  setInterval(checkServer, 8000);
+});
+
+// ═══════════════════════════════════════════════════════════
+// SERVER CHECK
+// ═══════════════════════════════════════════════════════════
+async function checkServer() {
+  try {
+    const r = await fetch(BACKEND+'/health', {signal: AbortSignal.timeout(2500)});
+    if (r.ok) {
+      const d = await r.json();
+      serverOk = d.model_loaded;
+      setSrvUI(serverOk ? 'ok' : 'loading', d);
+      return;
+    }
+  } catch(e) {}
+  serverOk = false;
+  setSrvUI('err', null);
+}
+
+function setSrvUI(state, data) {
+  const dot   = document.getElementById('srv-dot');
+  const lbl   = document.getElementById('srv-label');
+  const mode  = document.getElementById('mode-badge');
+  const devEl = document.getElementById('device-lbl');
+
+  dot.className = state === 'ok' ? 'ok' : state === 'err' ? 'err' : '';
+
+  if (state === 'ok') {
+    lbl.textContent = 'Grounding DINO · Connected';
+    mode.textContent = '● DINO Backend';
+    mode.style.borderColor = '#22c55e'; mode.style.color = '#22c55e';
+    if (data?.device) devEl.textContent = data.device.toUpperCase();
+  } else if (state === 'loading') {
+    lbl.textContent = 'Server · Model loading…';
+    mode.textContent = '● Loading…';
+    mode.style.borderColor = '#f59e0b'; mode.style.color = '#f59e0b';
+  } else {
+    lbl.textContent = 'Server offline — start server.py';
+    mode.textContent = '○ No Backend';
+    mode.style.borderColor = '#ef4444'; mode.style.color = '#ef4444';
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// VIDEO
+// ═══════════════════════════════════════════════════════════
+function loadVid(e) {
+  const f = e.target.files[0]; if (!f) return;
+  vid.src = URL.createObjectURL(f); vid.load();
+}
+function onVidMeta() {
+  document.getElementById('load-ov').style.display = 'none';
+  document.getElementById('pos-bar').style.display = 'block';
+  totalFrames = Math.floor(vid.duration * VID_FPS);
+  document.getElementById('scrubber').max = totalFrames;
+  sizeDetCv(); updateUI(); drawMap();
+  setTimeout(runDetection, 300);
+}
+function sizeDetCv() {
+  const w = document.getElementById('vid-wrap');
+  detCv.width = w.offsetWidth; detCv.height = w.offsetHeight;
+}
+
+// ═══════════════════════════════════════════════════════════
+// PLAYBACK
+// ═══════════════════════════════════════════════════════════
+function togglePlay() {
+  if (!vid.src || !vid.duration) return;
+  if (isPlaying) {
+    vid.pause(); isPlaying=false; cancelAnimationFrame(animId);
+  } else {
+    vid.play(); isPlaying=true; loop();
+  }
+  updatePlayBtn();
+}
+function updatePlayBtn() {
+  document.getElementById('play-btn').textContent = isPlaying ? '⏸ Pause' : '▶ Play';
+}
+function doReset() {
+  vid.pause(); vid.currentTime=0;
+  isPlaying=false; curFrame=0; detections=[];
+  lastDetTime=-999; cancelAnimationFrame(animId);
+  updatePlayBtn(); updateUI(); clearDetCv();
+  renderDetStrip([]); renderMapPills([]);
+  resetAccUI(); drawMap();
+}
+function loop() {
+  if (!isPlaying) return;
+  curFrame = Math.floor(vid.currentTime * VID_FPS);
+  updateUI();
+  if (!isDetecting && (vid.currentTime - lastDetTime) >= DET_EVERY) {
+    lastDetTime = vid.currentTime;
+    runDetection();
+  }
+  animId = requestAnimationFrame(loop);
+}
+function onScrub(v) {
+  curFrame = parseInt(v);
+  if (vid.duration) vid.currentTime = curFrame/VID_FPS;
+  updateUI();
+}
+function onScrubEnd() { runDetection(); }
+
+function updateUI() {
+  const f=curFrame, t=totalFrames||0;
+  document.getElementById('fc').textContent = `Frame: ${f} / ${t}`;
+  document.getElementById('frame-badge').textContent = `Frame: ${f}`;
+  document.getElementById('scrubber').value = f;
+  if (t>0) {
+    const p = f/t;
+    const lat = (29.7466 + p*.008).toFixed(6);
+    const lon = (77.7205 + p*.003).toFixed(6);
+    document.getElementById('meta-ll').textContent =
+      `latitude: ${lat} | longitude: ${lon}`;
+  }
+  drawMap();
+}
+
+// ═══════════════════════════════════════════════════════════
+// MAP
+// ═══════════════════════════════════════════════════════════
+function drawMap() {
+  if (!mapCv) return;
+  const W=mapCv.width, H=mapCv.height;
+  if (W<10||H<10) return;
+  const prog = totalFrames>0 ? Math.min(curFrame/totalFrames,1) : 0;
+
+  // ── Base terrain ──
+  mapCtx.fillStyle='#b8a472'; mapCtx.fillRect(0,0,W,H);
+
+  // Right farmland grid
+  const fc=['#285c14','#336b1c','#1e4e0c','#3f7a22','#294f10','#3a6c1a','#224a0a'];
+  for(let r=0;r<10;r++) for(let c=0;c<3;c++){
+    mapCtx.fillStyle=fc[(r*3+c)%fc.length];
+    mapCtx.fillRect(W*.56+c*W*.15, r*(H/10)+1, W*.14-1, H/10-2);
+  }
+  mapCtx.fillStyle='#1e4a0c';
+  mapCtx.fillRect(W*.9,0,W*.1,H);
+
+  // Left strip
+  mapCtx.fillStyle='#3a6820';
+  mapCtx.fillRect(0,0,W*.07,H*.55);
+  mapCtx.fillRect(0,H*.65,W*.07,H*.35);
+
+  // Construction zone
+  mapCtx.fillStyle='#c09868'; mapCtx.fillRect(W*.08,0,W*.46,H);
+  mapCtx.fillStyle='#a07840';
+  mapCtx.fillRect(W*.10,H*.12,W*.15,H*.18);
+  mapCtx.fillRect(W*.25,H*.35,W*.10,H*.14);
+  mapCtx.fillRect(W*.12,H*.60,W*.18,H*.12);
+  mapCtx.fillStyle='#d0b080';
+  mapCtx.fillRect(W*.15,H*.30,W*.08,H*.08);
+  mapCtx.fillRect(W*.32,H*.55,W*.12,H*.10);
+
+  // Buildings
+  [[.17,.78,.14,.07,'#5a6880'],[.20,.87,.16,.05,'#4e5e74'],
+   [.16,.72,.06,.05,'#607090'],[.35,.80,.12,.06,'#5c6d84'],
+   [.10,.82,.05,.09,'#4a5870']].forEach(([rx,ry,rw,rh,col])=>{
+    mapCtx.fillStyle=col;
+    mapCtx.fillRect(rx*W,ry*H,rw*W,rh*H);
+    mapCtx.strokeStyle='#384460';mapCtx.lineWidth=1;
+    mapCtx.strokeRect(rx*W,ry*H,rw*W,rh*H);
+  });
+
+  // Formation
+  const tx=W*.36, tw=W*.07, tx1=tx-tw/2, tx2=tx+tw/2;
+  mapCtx.fillStyle='#90a0a4'; mapCtx.fillRect(tx1,0,tw,H);
+
+  // Completed (green)
+  const posY=H*(1-prog);
+  if(posY<H){
+    mapCtx.fillStyle='rgba(34,197,94,.62)';
+    mapCtx.fillRect(tx1,posY,tw,H-posY);
+  }
+  // In-progress band (amber)
+  const bandH=H*.055;
+  if(posY-bandH>0&&prog>.02){
+    mapCtx.fillStyle='rgba(245,158,11,.72)';
+    mapCtx.fillRect(tx1,posY-bandH,tw,bandH);
+  }
+
+  // Rails
+  const ro=tw*.22;
+  mapCtx.strokeStyle='#d8d8d8'; mapCtx.lineWidth=2;
+  [tx-ro,tx+ro].forEach(rx=>{
+    mapCtx.beginPath();mapCtx.moveTo(rx,0);mapCtx.lineTo(rx,H);mapCtx.stroke();
+  });
+  // Sleeper dashes
+  mapCtx.strokeStyle='#9aabac'; mapCtx.lineWidth=1.5;
+  for(let sy=H/28;sy<H;sy+=H/28){
+    mapCtx.beginPath();mapCtx.moveTo(tx1+4,sy);mapCtx.lineTo(tx2-4,sy);mapCtx.stroke();
+  }
+
+  // Existing track right
+  mapCtx.strokeStyle='#505050'; mapCtx.lineWidth=2;
+  mapCtx.beginPath();mapCtx.moveTo(W*.54,0);mapCtx.lineTo(W*.54,H);mapCtx.stroke();
+
+  // Position arrow
+  if(totalFrames>0){
+    const ax=tx, ay=posY, s=12;
+    mapCtx.fillStyle='#111';
+    mapCtx.beginPath();
+    mapCtx.moveTo(ax,ay-s*1.3);
+    mapCtx.lineTo(ax-s*.6,ay);mapCtx.lineTo(ax-s*.2,ay);
+    mapCtx.lineTo(ax-s*.2,ay+s*.9);mapCtx.lineTo(ax+s*.2,ay+s*.9);
+    mapCtx.lineTo(ax+s*.2,ay);mapCtx.lineTo(ax+s*.6,ay);
+    mapCtx.closePath(); mapCtx.fill();
+    mapCtx.strokeStyle='rgba(255,255,255,.4)';mapCtx.lineWidth=1;mapCtx.stroke();
+  }
+
+  // Scale
+  mapCtx.fillStyle='rgba(255,255,255,.8)';
+  mapCtx.fillRect(W-88,H-18,78,12);
+  mapCtx.fillStyle='#333';
+  mapCtx.font='8.5px IBM Plex Mono,monospace';
+  mapCtx.textAlign='center';
+  mapCtx.fillText('≈ 100m',W-49,H-10);
+}
+
+// ═══════════════════════════════════════════════════════════
+// DETECTION  (Grounding DINO backend)
+// ═══════════════════════════════════════════════════════════
+async function runDetection() {
+  if (!vid.videoWidth || isDetecting) return;
+  isDetecting = true;
+  document.getElementById('analyzing').style.display = 'block';
+
+  try {
+    // Capture frame
+    const tmp = document.createElement('canvas');
+    tmp.width = 640;
+    tmp.height = Math.round(640 * vid.videoHeight / vid.videoWidth);
+    tmp.getContext('2d').drawImage(vid, 0, 0, tmp.width, tmp.height);
+    const b64 = tmp.toDataURL('image/jpeg',.82).split(',')[1];
+
+    const boxThr = document.getElementById('box-thr').value / 100;
+    const txtThr = document.getElementById('txt-thr').value / 100;
+
+    if (!serverOk) {
+      // Server offline: show error state
+      document.getElementById('analyzing').style.display = 'none';
+      isDetecting = false;
+      renderDetStrip([{label:'Server offline',confidence:0}]);
+      return;
+    }
+
+    const resp = await fetch(BACKEND+'/detect', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({
+        image: b64,
+        box_threshold: boxThr,
+        text_threshold: txtThr,
+        max_detections: 12,
+      }),
+    });
+
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+
+    detections = data.detections || [];
+    drawDetections();
+    renderDetStrip(detections);
+    renderMapPills(detections);
+
+    if (data.phase)   updatePhaseUI(data.phase);
+    if (data.metrics) updateAccUI(data.metrics);
+
+  } catch(err) {
+    console.error('Detection error:', err);
+    // If server connection failed, update status
+    if (err.name === 'TypeError' || err.message.includes('fetch')) {
+      serverOk = false;
+      setSrvUI('err', null);
+    }
+  } finally {
+    isDetecting = false;
+    document.getElementById('analyzing').style.display = 'none';
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// DRAW DETECTIONS ON CANVAS
+// ═══════════════════════════════════════════════════════════
+function clearDetCv() { detCtx.clearRect(0,0,detCv.width,detCv.height); }
+
+function drawDetections() {
+  sizeDetCv(); clearDetCv();
+  if (!detections.length) return;
+  const W=detCv.width, H=detCv.height;
+
+  detections.forEach(d => {
+    const st = CAT_CLR[d.label] || CAT_CLR._default;
+    const [x1p,y1p,x2p,y2p] = d.bbox;
+    const x1=x1p/100*W, y1=y1p/100*H;
+    const bw=(x2p-x1p)/100*W, bh=(y2p-y1p)/100*H;
+    if (bw<8||bh<8) return;
+
+    // Filled region
+    detCtx.fillStyle=st.f; detCtx.fillRect(x1,y1,bw,bh);
+    detCtx.strokeStyle=st.s; detCtx.lineWidth=2.5; detCtx.strokeRect(x1,y1,bw,bh);
+
+    // Label
+    const txt = d.label;
+    detCtx.font='600 11px IBM Plex Mono,monospace';
+    const tw = detCtx.measureText(txt).width;
+    const lx = x1, ly = y1>22 ? y1-20 : y1+bh+2;
+    detCtx.fillStyle=st.s; detCtx.fillRect(lx,ly,tw+10,17);
+    detCtx.fillStyle='#fff'; detCtx.fillText(txt,lx+5,ly+12);
+
+    // Confidence
+    detCtx.font='9px IBM Plex Mono,monospace';
+    detCtx.fillStyle='rgba(255,255,255,.7)';
+    detCtx.fillText(`${Math.round(d.confidence*100)}%`,lx+tw+13,ly+11);
+  });
+}
+
+// ═══════════════════════════════════════════════════════════
+// DETECTION STRIP
+// ═══════════════════════════════════════════════════════════
+function renderDetStrip(dets) {
+  const el = document.getElementById('det-strip');
+  if (!dets.length) {
+    el.innerHTML='<span style="font-size:10px;color:#2a3040;font-family:var(--fm)">No detections</span>';
+    return;
+  }
+  el.innerHTML = dets.map(d => {
+    const st = CAT_CLR[d.label]||CAT_CLR._default;
+    const pct = Math.round(d.confidence*100);
+    return `<div class="dsi"><div class="dsi-dot" style="background:${st.s}"></div>
+      <span>${d.label} <span style="color:#505a6e">${pct>0?pct+'%':''}</span></span></div>`;
+  }).join('');
+}
+
+function renderMapPills(dets) {
+  const el = document.getElementById('map-cat-pills');
+  const seen = {};
+  dets.forEach(d => { if (!seen[d.label]) seen[d.label]=d; });
+  el.innerHTML = Object.values(seen).map(d => {
+    const st=CAT_CLR[d.label]||CAT_CLR._default;
+    return `<div class="mcp" style="border-color:${st.s}">${d.label}</div>`;
+  }).join('');
+}
+
+// ═══════════════════════════════════════════════════════════
+// PHASE UI
+// ═══════════════════════════════════════════════════════════
+function updatePhaseUI(ph) {
+  lastPhase = ph;
+  const id = ph.id;
+  const conf = ph.confidence;
+
+  // Step styling
+  for (let i=1; i<=5; i++) {
+    const el = document.getElementById(`ps${i}`);
+    const col = PHASE_COLORS[i];
+    el.classList.remove('active','done');
+    if (i < id) {
+      el.classList.add('done');
+      el.style.color = col;
+    } else if (i === id) {
+      el.classList.add('active');
+      el.style.color = col;
+      el.style.borderColor = col;
+      el.style.background = col+'15';
+    } else {
+      el.style.color = '#2a3040';
+      el.style.borderColor = 'var(--border2)';
+      el.style.background = 'var(--bg3)';
+    }
+  }
+
+  // Confidence bar
+  document.getElementById('phase-conf-bar').style.width = (conf*100)+'%';
+  document.getElementById('phase-conf-bar').style.background = PHASE_COLORS[id];
+  document.getElementById('phase-conf-pct').textContent = Math.round(conf*100)+'%';
+
+  // Score pills
+  if (ph.all_scores) {
+    for (let i=1; i<=5; i++) {
+      const sc = ph.all_scores[String(i)] || 0;
+      const el = document.getElementById(`psc${i}`);
+      el.textContent = `P${i}: ${sc.toFixed(1)}`;
+      el.classList.toggle('best', i===id);
+      if (i===id) el.style.color=PHASE_COLORS[i];
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// ACCURACY UI
+// ═══════════════════════════════════════════════════════════
+function buildHistogram(vals) {
+  const row = document.getElementById('hist-row');
+  row.innerHTML = '';
+  const max = Math.max(...vals, 1);
+  for (let i=0; i<10; i++) {
+    const div = document.createElement('div');
+    div.className = 'hist-bar';
+    div.id = `hb${i}`;
+    const h = vals[i] ? Math.max(4, (vals[i]/max)*20) : 2;
+    div.style.height = h+'px';
+    const opacity = i < 3 ? '.3' : i < 6 ? '.6' : '1';
+    div.style.opacity = opacity;
+    row.appendChild(div);
+  }
+  histInit = true;
+}
+
+function updateHistogram(hist) {
+  if (!histInit || !hist) return;
+  const max = Math.max(...hist, 1);
+  for (let i=0; i<10; i++) {
+    const el = document.getElementById(`hb${i}`);
+    if (!el) continue;
+    const h = hist[i] ? Math.max(4,(hist[i]/max)*20) : 2;
+    el.style.height = h+'px';
+  }
+}
+
+function updateAccUI(m) {
+  lastMetrics = m;
+  const avgEl = document.getElementById('avg-conf');
+  const avg = m.avg_confidence;
+  avgEl.textContent = avg ? Math.round(avg*100)+'%' : '—';
+  // Color: red < 50%, amber < 70%, green >= 70%
+  avgEl.style.color = avg >= .7 ? 'var(--green)' : avg >= .5 ? 'var(--amber)' : 'var(--red)';
+
+  document.getElementById('det-count').textContent = m.detection_count ?? '—';
+  document.getElementById('infer-ms').textContent  = m.inference_ms ? m.inference_ms+'ms' : '—';
+  document.getElementById('device-lbl').textContent= (m.device||'—').toUpperCase();
+
+  updateHistogram(m.confidence_histogram);
+
+  // Per-category bars
+  const el = document.getElementById('acc-cats');
+  const cats = m.category_confidence || {};
+  const entries = Object.entries(cats).sort((a,b)=>b[1]-a[1]);
+  if (!entries.length) { el.innerHTML=''; return; }
+
+  el.innerHTML = entries.map(([cat,conf]) => {
+    const st = CAT_CLR[cat]||CAT_CLR._default;
+    const pct = Math.round(conf*100);
+    return `<div class="acr">
+      <div class="acr-name" style="color:${st.s}">${cat}</div>
+      <div class="acr-track">
+        <div class="acr-fill" style="width:${pct}%;background:${st.s}"></div>
+      </div>
+      <div class="acr-pct">${pct}%</div>
+    </div>`;
+  }).join('');
+}
+
+function resetAccUI() {
+  ['avg-conf','det-count','infer-ms'].forEach(id=>{
+    document.getElementById(id).textContent='—';
+  });
+  document.getElementById('acc-cats').innerHTML='';
+  document.getElementById('phase-conf-pct').textContent='—';
+  document.getElementById('phase-conf-bar').style.width='0%';
+  buildHistogram([]);
+  for(let i=1;i<=5;i++){
+    const el=document.getElementById(`psc${i}`);
+    el.textContent=`P${i}: —`;el.classList.remove('best');
+    const ps=document.getElementById(`ps${i}`);
+    ps.classList.remove('active','done');
+    ps.style.color=PHASE_COLORS[i];
+    ps.style.borderColor='var(--border2)';
+    ps.style.background='var(--bg3)';
+  }
+}
+</script>
+</body>
+</html>
