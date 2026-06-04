@@ -1,715 +1,452 @@
 """
-Railway Construction Progress Monitoring Pipeline
-Uses Grounding DINO for open-vocabulary object detection on video frames.
-Detects: railway tracks, ballast, sleepers, bridges, vegetation, machinery, etc.
+Railway Monitor — Main Processing Pipeline
+Handles: frame extraction · chainage interpolation · detection · section aggregation
 """
 
-import os
 import cv2
 import json
-import torch
+import time
+import logging
 import numpy as np
 from pathlib import Path
-from datetime import datetime
-from dataclasses import dataclass, field, asdict
 from typing import List, Dict, Optional, Tuple
-import argparse
-import logging
+from datetime import datetime
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger(__name__)
+from src.detector import (
+    GroundingDINODetector, FrameResult, annotate_frame,
+    classify_phase, compute_progress_score, PHASES,
+)
+from src.sam2_engine import (
+    SAM2Segmentor, draw_masks, build_segment_summary,
+    compute_area_progress_score,
+)
+from src import database as db
 
-# ─────────────────────────────────────────────
-# DETECTION CATEGORIES — edit these text prompts
-# to match what Grounding DINO should look for.
-# ─────────────────────────────────────────────
-RAILWAY_PROMPTS = {
-    # Core track components
-    "track": [
-        "railway track",
-        "railroad rail",
-        "steel rail",
-        "track alignment",
-    ],
-    "ballast": [
-        "ballast bed",
-        "crushed stone ballast",
-        "track ballast",
-        "gravel ballast layer",
-    ],
-    "sleeper": [
-        "railway sleeper",
-        "railroad tie",
-        "concrete sleeper",
-        "wooden sleeper",
-    ],
+log = logging.getLogger("railway.pipeline")
 
-    # Civil structures
-    "bridge": [
-        "railway bridge",
-        "viaduct",
-        "girder bridge",
-        "bridge deck under construction",
-    ],
-    "culvert": [
-        "culvert",
-        "drainage culvert",
-        "box culvert",
-    ],
-    "embankment": [
-        "railway embankment",
-        "earthwork embankment",
-        "formation level",
-        "earthen bank",
-    ],
-    "cutting": [
-        "railway cutting",
-        "rock cutting",
-        "slope cutting",
-    ],
-
-    # Vegetation
-    "vegetation_cleared": [
-        "cleared vegetation",
-        "cleared forest",
-        "stumps cleared land",
-    ],
-    "vegetation_dense": [
-        "dense forest",
-        "thick vegetation",
-        "jungle",
-        "trees",
-    ],
-    "vegetation_light": [
-        "shrubs",
-        "grass",
-        "light vegetation",
-        "bushes",
-    ],
-
-    # Construction activity & machinery
-    "excavator": [
-        "excavator",
-        "backhoe",
-        "earth mover",
-        "digging machine",
-    ],
-    "crane": [
-        "crane",
-        "tower crane",
-        "construction crane",
-    ],
-    "truck": [
-        "dump truck",
-        "construction truck",
-        "tipper truck",
-        "lorry",
-    ],
-    "workers": [
-        "construction workers",
-        "railway workers",
-        "laborers",
-    ],
-
-    # Stage indicators
-    "earthwork": [
-        "exposed earth",
-        "earthwork",
-        "subgrade preparation",
-        "compacted earth",
-    ],
-    "track_laying": [
-        "track laying",
-        "rail laying",
-        "laying sleepers",
-        "track installation",
-    ],
-    "finished_track": [
-        "completed railway track",
-        "laid track",
-        "track with ballast",
-        "finished railroad",
-    ],
-}
-
-# Flatten all prompts for a single Grounding DINO call
-def build_text_prompt() -> str:
-    """Build a combined text prompt for Grounding DINO."""
-    all_labels = []
-    for category, prompts in RAILWAY_PROMPTS.items():
-        all_labels.extend(prompts)
-    # Grounding DINO uses period-separated labels
-    return " . ".join(all_labels) + " ."
-
-# Map flat label back to category
-LABEL_TO_CATEGORY: Dict[str, str] = {}
-for cat, prompts in RAILWAY_PROMPTS.items():
-    for p in prompts:
-        LABEL_TO_CATEGORY[p.lower()] = cat
+SECTION_SIZE_KM = 0.5   # 500m sections
 
 
-# ─────────────────────────────────────────────
-# Progress stage weights
-# Higher weight = stronger indicator of progress
-# ─────────────────────────────────────────────
-PROGRESS_WEIGHTS = {
-    "earthwork":          1,
-    "vegetation_cleared": 1,
-    "embankment":         2,
-    "cutting":            2,
-    "culvert":            3,
-    "ballast":            4,
-    "sleeper":            4,
-    "track":              5,
-    "track_laying":       5,
-    "finished_track":     6,
-    "bridge":             4,
-    # Non-progress (context only, weight 0)
-    "vegetation_dense":   0,
-    "vegetation_light":   0,
-    "excavator":          1,
-    "crane":              1,
-    "truck":              1,
-    "workers":            1,
-}
+# ── Frame Extractor ───────────────────────────────────────────────
 
-MAX_SCORE = sum(PROGRESS_WEIGHTS.values())
-
-
-@dataclass
-class Detection:
-    label: str
-    category: str
-    confidence: float
-    bbox: List[float]  # [x1, y1, x2, y2] normalized 0-1
-
-
-@dataclass
-class FrameResult:
-    video_name: str
-    frame_index: int
-    timestamp_sec: float
-    frame_path: str
-    detections: List[Detection] = field(default_factory=list)
-    progress_score: float = 0.0
-    stage: str = "unknown"
-    category_counts: Dict[str, int] = field(default_factory=dict)
-
-
-def classify_stage(category_counts: Dict[str, int]) -> str:
-    """Classify the construction stage from detected categories."""
-    cats = set(category_counts.keys())
-    if "finished_track" in cats or ("track" in cats and "ballast" in cats and "sleeper" in cats):
-        return "Track Completed"
-    if "track_laying" in cats or "sleeper" in cats or "track" in cats:
-        return "Track Laying"
-    if "ballast" in cats:
-        return "Ballasting"
-    if "embankment" in cats or "cutting" in cats:
-        return "Formation / Earthworks"
-    if "vegetation_cleared" in cats or "earthwork" in cats:
-        return "Land Clearance"
-    if "vegetation_dense" in cats and len(cats) <= 2:
-        return "Pre-Construction"
-    return "Survey / Initial"
-
-
-def compute_progress_score(category_counts: Dict[str, int]) -> float:
-    """Weighted score 0-100 from detected categories."""
-    score = 0
-    for cat, count in category_counts.items():
-        w = PROGRESS_WEIGHTS.get(cat, 0)
-        score += w * min(count, 3)  # cap contribution per category
-    return round(min(score / (MAX_SCORE * 1.5) * 100, 100), 1)
-
-
-# ─────────────────────────────────────────────
-# Frame Extractor
-# ─────────────────────────────────────────────
 class FrameExtractor:
     def __init__(
         self,
         output_dir: str,
         fps: float = 1.0,
         max_frames: int = 200,
-        resize: Optional[Tuple[int, int]] = (1280, 720),
+        resize: Tuple[int, int] = (1280, 720),
     ):
         self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
         self.fps = fps
         self.max_frames = max_frames
         self.resize = resize
 
-    def extract(self, video_path: str) -> List[Dict]:
-        """Extract frames from video, return list of frame metadata."""
-        video_path = Path(video_path)
-        cap = cv2.VideoCapture(str(video_path))
+    def extract(self, video_path: str, video_id: int,
+                chainage_start: float, chainage_end: float) -> List[Dict]:
+        vp = Path(video_path)
+        cap = cv2.VideoCapture(str(vp))
         if not cap.isOpened():
-            raise IOError(f"Cannot open video: {video_path}")
+            raise IOError(f"Cannot open: {vp}")
 
-        video_fps = cap.get(cv2.CAP_PROP_FPS)
+        src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        duration_sec = total_frames / video_fps
+        duration = total_frames / src_fps
 
-        step = max(1, int(video_fps / self.fps))
-        frame_indices = list(range(0, total_frames, step))
-        if len(frame_indices) > self.max_frames:
-            # Even sampling to max_frames
-            step2 = len(frame_indices) // self.max_frames
-            frame_indices = frame_indices[::step2]
+        step = max(1, int(src_fps / self.fps))
+        indices = list(range(0, total_frames, step))
+        if len(indices) > self.max_frames:
+            step2 = len(indices) // self.max_frames
+            indices = indices[::step2]
 
-        log.info(f"Video: {video_path.name} | Duration: {duration_sec:.1f}s | "
-                 f"Source FPS: {video_fps:.1f} | Extracting {len(frame_indices)} frames")
+        log.info(f"Video: {vp.name} | {duration:.1f}s | extracting {len(indices)} frames "
+                 f"| chainage {chainage_start:.1f}–{chainage_end:.1f} km")
+
+        # Update video meta in DB
+        db.update_video_meta(video_id, duration, total_frames, src_fps)
+
+        out_dir = self.output_dir / vp.stem
+        out_dir.mkdir(parents=True, exist_ok=True)
 
         extracted = []
-        video_name = video_path.stem
-        frame_dir = self.output_dir / video_name
-        frame_dir.mkdir(exist_ok=True)
-
-        for idx, frame_no in enumerate(frame_indices):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
+        for idx, fno in enumerate(indices):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fno)
             ret, frame = cap.read()
             if not ret:
                 continue
-
             if self.resize:
                 frame = cv2.resize(frame, self.resize)
 
-            timestamp = frame_no / video_fps
-            fname = f"frame_{idx:05d}_t{timestamp:.2f}s.jpg"
-            fpath = frame_dir / fname
-            cv2.imwrite(str(fpath), frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            ts = fno / src_fps
+            # Interpolate chainage linearly along the video
+            ratio = ts / duration if duration > 0 else 0
+            chainage_km = chainage_start + ratio * (chainage_end - chainage_start)
+
+            fname = f"frame_{idx:05d}_km{chainage_km:.3f}.jpg"
+            fpath = out_dir / fname
+            cv2.imwrite(str(fpath), frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
             extracted.append({
-                "video_name": video_name,
+                "video_id": video_id,
+                "video_name": vp.stem,
                 "frame_index": idx,
-                "frame_no": frame_no,
-                "timestamp_sec": round(timestamp, 3),
+                "frame_no": fno,
+                "timestamp_sec": round(ts, 3),
+                "chainage_km": round(chainage_km, 4),
                 "frame_path": str(fpath),
             })
 
         cap.release()
-        log.info(f"Extracted {len(extracted)} frames → {frame_dir}")
+        log.info(f"Extracted {len(extracted)} frames → {out_dir}")
         return extracted
 
 
-# ─────────────────────────────────────────────
-# Grounding DINO Detector
-# ─────────────────────────────────────────────
-class GroundingDINODetector:
-    """
-    Wraps the Grounding DINO model.
-    Supports two backends:
-      - 'groundingdino' : official GroundingDINO package
-      - 'transformers'  : HuggingFace transformers pipeline (easier install)
-    """
+# ── Section Aggregator ────────────────────────────────────────────
 
-    def __init__(
-        self,
-        config_path: Optional[str] = None,
-        checkpoint_path: Optional[str] = None,
-        device: str = "auto",
-        box_threshold: float = 0.30,
-        text_threshold: float = 0.25,
-        backend: str = "transformers",
-    ):
-        self.box_threshold = box_threshold
-        self.text_threshold = text_threshold
-        self.backend = backend
-        self.device = self._resolve_device(device)
-        self.model = None
-        self.processor = None
-        self._load_model(config_path, checkpoint_path)
-        self.text_prompt = build_text_prompt()
-        log.info(f"Grounding DINO ready on {self.device} (backend={backend})")
+def aggregate_sections(
+    results: List[FrameResult],
+    video_meta: Dict,
+    section_size_km: float = SECTION_SIZE_KM,
+) -> List[Dict]:
+    """Group frame results into chainage sections and compute per-section progress."""
+    if not results:
+        return []
 
-    def _resolve_device(self, device: str) -> str:
-        if device == "auto":
-            return "cuda" if torch.cuda.is_available() else "cpu"
-        return device
+    # Group by section
+    sections: Dict[str, List[FrameResult]] = {}
+    for r in results:
+        # Section ID e.g. "km_042.0_042.5"
+        sec_start = int(r.chainage_km / section_size_km) * section_size_km
+        sec_end = sec_start + section_size_km
+        sec_id = f"km_{sec_start:06.2f}_{sec_end:06.2f}"
+        sections.setdefault(sec_id, []).append(r)
 
-    def _load_model(self, config_path, checkpoint_path):
-        if self.backend == "transformers":
-            self._load_hf()
-        elif self.backend == "groundingdino":
-            self._load_official(config_path, checkpoint_path)
+    aggregated = []
+    for sec_id, frames in sections.items():
+        # Pool all detections
+        cat_counts: Dict[str, int] = {}
+        cat_confs: Dict[str, List[float]] = {}
+        all_confs = []
+
+        for fr in frames:
+            for cat, cnt in fr.category_counts.items():
+                cat_counts[cat] = cat_counts.get(cat, 0) + cnt
+            for cat, conf in fr.category_confidences.items():
+                cat_confs.setdefault(cat, []).append(conf)
+            for det in fr.detections:
+                all_confs.append(det.confidence)
+
+        # Best confidence per category for phase classification
+        best_conf = {cat: max(vals) for cat, vals in cat_confs.items()}
+        phase_id, phase_conf, _ = classify_phase(best_conf)
+        progress_score = compute_progress_score(cat_counts)
+
+        # Centroid chainage
+        centroid = sum(f.chainage_km for f in frames) / len(frames)
+
+        # GPS interpolation
+        total_dist = video_meta["chainage_end_km"] - video_meta["chainage_start_km"]
+        if total_dist > 0:
+            ratio = (centroid - video_meta["chainage_start_km"]) / total_dist
         else:
-            raise ValueError(f"Unknown backend: {self.backend}")
+            ratio = 0.5
+        gps_lat = gps_lon = None
+        if (video_meta.get("gps_lat_start") and video_meta.get("gps_lat_end")):
+            gps_lat = video_meta["gps_lat_start"] + ratio * (
+                video_meta["gps_lat_end"] - video_meta["gps_lat_start"])
+            gps_lon = video_meta["gps_lon_start"] + ratio * (
+                video_meta["gps_lon_end"] - video_meta["gps_lon_start"])
 
-    def _load_hf(self):
-        """Load via HuggingFace transformers (recommended for ease of use)."""
-        from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
-        model_id = "IDEA-Research/grounding-dino-base"
-        log.info(f"Loading {model_id} from HuggingFace...")
-        self.processor = AutoProcessor.from_pretrained(model_id)
-        self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
-            model_id, torch_dtype=torch.float16 if self.device == "cuda" else torch.float32
-        ).to(self.device)
+        aggregated.append({
+            "section_id": sec_id,
+            "chainage_km": round(centroid, 3),
+            "survey_date": video_meta["survey_date"],
+            "video_id": video_meta["id"],
+            "phase_id": phase_id,
+            "phase_name": PHASES[phase_id]["name"],
+            "progress_score": progress_score,
+            "dominant_categories": json.dumps(
+                sorted(cat_counts, key=cat_counts.get, reverse=True)[:5]
+            ),
+            "frame_count": len(frames),
+            "avg_confidence": round(
+                sum(all_confs) / len(all_confs) if all_confs else 0, 4
+            ),
+            "gps_lat": round(gps_lat, 6) if gps_lat else None,
+            "gps_lon": round(gps_lon, 6) if gps_lon else None,
+        })
 
-    def _load_official(self, config_path, checkpoint_path):
-        """Load via official GroundingDINO package."""
-        from groundingdino.util.inference import load_model
-        assert config_path and checkpoint_path, (
-            "config_path and checkpoint_path required for official backend"
-        )
-        self.model = load_model(config_path, checkpoint_path, device=self.device)
-
-    def detect(self, image_bgr: np.ndarray) -> List[Detection]:
-        """Run detection on a single BGR frame, return list of Detection objects."""
-        if self.backend == "transformers":
-            return self._detect_hf(image_bgr)
-        return self._detect_official(image_bgr)
-
-    def _detect_hf(self, image_bgr: np.ndarray) -> List[Detection]:
-        from PIL import Image
-        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
-        pil_image = Image.fromarray(image_rgb)
-        h, w = image_bgr.shape[:2]
-
-        inputs = self.processor(
-            images=pil_image,
-            text=self.text_prompt,
-            return_tensors="pt"
-        ).to(self.device)
-
-        with torch.no_grad():
-            outputs = self.model(**inputs)
-
-        results = self.processor.post_process_grounded_object_detection(
-            outputs,
-            inputs.input_ids,
-            box_threshold=self.box_threshold,
-            text_threshold=self.text_threshold,
-            target_sizes=[(h, w)],
-        )
-
-        detections = []
-        for score, label, box in zip(
-            results[0]["scores"], results[0]["labels"], results[0]["boxes"]
-        ):
-            label_str = label.lower().strip()
-            category = LABEL_TO_CATEGORY.get(label_str, "other")
-            x1, y1, x2, y2 = box.tolist()
-            detections.append(Detection(
-                label=label_str,
-                category=category,
-                confidence=round(float(score), 4),
-                bbox=[round(x1/w, 4), round(y1/h, 4), round(x2/w, 4), round(y2/h, 4)],
-            ))
-        return detections
-
-    def _detect_official(self, image_bgr: np.ndarray) -> List[Detection]:
-        from groundingdino.util.inference import predict
-        import torchvision.transforms as T
-        from PIL import Image
-
-        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
-        pil_image = Image.fromarray(image_rgb)
-        h, w = image_bgr.shape[:2]
-
-        transform = T.Compose([
-            T.RandomResize([800], max_size=1333),
-            T.ToTensor(),
-            T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-        ])
-        image_tensor, _ = transform(pil_image, None)
-
-        boxes, logits, phrases = predict(
-            model=self.model,
-            image=image_tensor,
-            caption=self.text_prompt,
-            box_threshold=self.box_threshold,
-            text_threshold=self.text_threshold,
-            device=self.device,
-        )
-
-        detections = []
-        for box, logit, phrase in zip(boxes, logits, phrases):
-            label_str = phrase.lower().strip()
-            category = LABEL_TO_CATEGORY.get(label_str, "other")
-            cx, cy, bw, bh = box.tolist()
-            detections.append(Detection(
-                label=label_str,
-                category=category,
-                confidence=round(float(logit), 4),
-                bbox=[
-                    round(cx - bw/2, 4), round(cy - bh/2, 4),
-                    round(cx + bw/2, 4), round(cy + bh/2, 4),
-                ],
-            ))
-        return detections
+    return sorted(aggregated, key=lambda x: x["chainage_km"])
 
 
-# ─────────────────────────────────────────────
-# Frame Annotator
-# ─────────────────────────────────────────────
-CATEGORY_COLORS_BGR = {
-    "track":              (0,   200, 50),
-    "ballast":            (0,   180, 220),
-    "sleeper":            (0,   160, 255),
-    "bridge":             (255, 120, 30),
-    "culvert":            (255, 180, 0),
-    "embankment":         (80,  200, 180),
-    "cutting":            (60,  140, 220),
-    "vegetation_cleared": (0,   210, 130),
-    "vegetation_dense":   (0,   150, 60),
-    "vegetation_light":   (50,  200, 100),
-    "excavator":          (30,  30,  220),
-    "crane":              (0,   80,  200),
-    "truck":              (60,  60,  200),
-    "workers":            (200, 80,  200),
-    "earthwork":          (80,  100, 160),
-    "track_laying":       (0,   230, 120),
-    "finished_track":     (0,   255, 80),
-    "other":              (150, 150, 150),
-}
+# ── Main Pipeline ─────────────────────────────────────────────────
 
-
-def annotate_frame(
-    image: np.ndarray,
-    result: FrameResult,
-    draw_bboxes: bool = True,
-) -> np.ndarray:
-    """Draw bounding boxes, labels, and progress HUD onto frame."""
-    h, w = image.shape[:2]
-    out = image.copy()
-
-    if draw_bboxes:
-        for det in result.detections:
-            color = CATEGORY_COLORS_BGR.get(det.category, (150, 150, 150))
-            x1 = int(det.bbox[0] * w)
-            y1 = int(det.bbox[1] * h)
-            x2 = int(det.bbox[2] * w)
-            y2 = int(det.bbox[3] * h)
-            cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
-            label_text = f"{det.category} {det.confidence:.2f}"
-            (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
-            cv2.rectangle(out, (x1, y1 - th - 8), (x1 + tw + 4, y1), color, -1)
-            cv2.putText(out, label_text, (x1 + 2, y1 - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 1, cv2.LINE_AA)
-
-    # HUD overlay (top-left)
-    overlay = out.copy()
-    cv2.rectangle(overlay, (0, 0), (420, 100), (0, 0, 0), -1)
-    cv2.addWeighted(overlay, 0.55, out, 0.45, 0, out)
-
-    cv2.putText(out, f"Stage: {result.stage}",
-                (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-    cv2.putText(out, f"Progress: {result.progress_score:.1f}%  |  t={result.timestamp_sec:.1f}s",
-                (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 230, 255), 1)
-
-    cats = ", ".join(sorted(result.category_counts.keys())[:6])
-    cv2.putText(out, f"Detected: {cats}",
-                (10, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 220, 180), 1)
-
-    # Progress bar
-    bar_x1, bar_y1, bar_x2, bar_y2 = 0, h - 8, w, h
-    cv2.rectangle(out, (bar_x1, bar_y1), (bar_x2, bar_y2), (40, 40, 40), -1)
-    fill = int(w * result.progress_score / 100)
-    cv2.rectangle(out, (bar_x1, bar_y1), (bar_x1 + fill, bar_y2), (0, 200, 100), -1)
-
-    return out
-
-
-# ─────────────────────────────────────────────
-# Main Pipeline
-# ─────────────────────────────────────────────
-class RailwayMonitoringPipeline:
-    def __init__(self, config: dict):
+class RailwayPipeline:
+    def __init__(self, config: Dict):
         self.config = config
-        self.output_dir = Path(config["output_dir"])
+        self.output_dir = Path(config.get("output_dir", "output"))
         self.frames_dir = self.output_dir / "frames"
         self.annotated_dir = self.output_dir / "annotated"
         self.reports_dir = self.output_dir / "reports"
         for d in [self.frames_dir, self.annotated_dir, self.reports_dir]:
             d.mkdir(parents=True, exist_ok=True)
 
+        db.init_db()
+
         self.extractor = FrameExtractor(
             output_dir=str(self.frames_dir),
             fps=config.get("extraction_fps", 1.0),
-            max_frames=config.get("max_frames", 150),
+            max_frames=config.get("max_frames", 200),
             resize=tuple(config.get("resize", [1280, 720])),
         )
-
         self.detector = GroundingDINODetector(
+            device=config.get("device", "auto"),
+            box_threshold=config.get("box_threshold", 0.28),
+            text_threshold=config.get("text_threshold", 0.23),
+            backend=config.get("backend", "transformers"),
             config_path=config.get("dino_config"),
             checkpoint_path=config.get("dino_checkpoint"),
+        )
+        # SAM2 segmentation (auto-fallback to bbox masks if not installed)
+        self.use_sam2 = config.get("use_sam2", True)
+        self.segmentor = SAM2Segmentor(
             device=config.get("device", "auto"),
-            box_threshold=config.get("box_threshold", 0.30),
-            text_threshold=config.get("text_threshold", 0.25),
-            backend=config.get("backend", "transformers"),
+            model_size=config.get("sam2_model_size", "tiny"),
+            checkpoint_dir=config.get("sam2_checkpoint_dir", "models/sam2"),
+        ) if self.use_sam2 else None
+        self.drone_altitude_m = config.get("drone_altitude_m", 60.0)
+        log.info(f"SAM2: {'enabled (' + (self.segmentor.model_size if self.segmentor and self.segmentor.available else 'bbox-fallback') + ')' if self.use_sam2 else 'disabled'}")
+
+    def process_video(
+        self,
+        video_path: str,
+        survey_date: str,
+        chainage_start_km: float,
+        chainage_end_km: float,
+        zone: str = "Unknown",
+        gps_start: Optional[Tuple[float, float]] = None,
+        gps_end: Optional[Tuple[float, float]] = None,
+        notes: str = "",
+    ) -> Dict:
+        """Process one video end-to-end. Returns section summary."""
+        log.info(f"\n{'='*60}\n{video_path}\n{'='*60}")
+
+        # Register in DB
+        video_id = db.register_video(
+            video_path, survey_date, chainage_start_km, chainage_end_km,
+            zone, gps_start, gps_end, notes,
         )
 
-    def run(self, video_paths: List[str]) -> Dict:
-        """Run the full pipeline on a list of videos."""
-        all_results: List[FrameResult] = []
+        # Extract frames
+        frames_meta = self.extractor.extract(
+            video_path, video_id, chainage_start_km, chainage_end_km
+        )
+
+        # Detect
+        results = self._process_frames(frames_meta)
+
+        # Persist detections
+        det_rows = []
+        for r in results:
+            for det in r.detections:
+                det_rows.append({
+                    "video_id": r.video_id,
+                    "frame_index": r.frame_index,
+                    "timestamp_sec": r.timestamp_sec,
+                    "chainage_km": r.chainage_km,
+                    "category": det.category,
+                    "raw_label": det.label,
+                    "confidence": det.confidence,
+                    "bbox_x1": det.bbox[0], "bbox_y1": det.bbox[1],
+                    "bbox_x2": det.bbox[2], "bbox_y2": det.bbox[3],
+                    "area_pct": det.area_pct,
+                })
+        if det_rows:
+            db.insert_detections_bulk(det_rows)
+
+        # Aggregate sections
+        video_meta = db.get_video_by_id(video_id)
+        sections = aggregate_sections(results, video_meta,
+                                      self.config.get("section_size_km", SECTION_SIZE_KM))
+        for sec in sections:
+            db.upsert_section_progress(sec)
+
+        # Update temporal comparisons
+        db.compute_and_store_temporal()
+
+        # Save JSON report
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-        for video_path in video_paths:
-            log.info(f"\n{'='*60}\nProcessing: {video_path}\n{'='*60}")
-            frames_meta = self.extractor.extract(video_path)
-            results = self._process_frames(frames_meta)
-            all_results.extend(results)
-
-        report = self._generate_report(all_results, run_id)
-        report_path = self.reports_dir / f"railway_report_{run_id}.json"
-        with open(report_path, "w") as f:
-            json.dump(report, f, indent=2, default=str)
-        log.info(f"\nReport saved → {report_path}")
-
-        # Summary timeline CSV
-        csv_path = self.reports_dir / f"timeline_{run_id}.csv"
-        self._save_timeline_csv(all_results, csv_path)
-        log.info(f"Timeline CSV → {csv_path}")
+        report = {
+            "run_id": run_id,
+            "video": video_path,
+            "survey_date": survey_date,
+            "chainage_start_km": chainage_start_km,
+            "chainage_end_km": chainage_end_km,
+            "frames_processed": len(results),
+            "sections": sections,
+            "avg_progress": round(
+                sum(s["progress_score"] for s in sections) / len(sections)
+                if sections else 0, 1
+            ),
+        }
+        rp = self.reports_dir / f"report_{Path(video_path).stem}_{run_id}.json"
+        with open(rp, "w") as f:
+            json.dump(report, f, indent=2)
+        log.info(f"Report → {rp}")
 
         return report
 
     def _process_frames(self, frames_meta: List[Dict]) -> List[FrameResult]:
         results = []
         total = len(frames_meta)
+        sam2_available = self.segmentor is not None
 
         for i, meta in enumerate(frames_meta):
-            log.info(f"  Frame {i+1}/{total} | t={meta['timestamp_sec']:.1f}s")
+            log.info(f"  Frame {i+1}/{total} | km={meta['chainage_km']:.2f} | t={meta['timestamp_sec']:.1f}s")
             image = cv2.imread(meta["frame_path"])
             if image is None:
-                log.warning(f"  Cannot read {meta['frame_path']}, skipping")
                 continue
 
+            # Stage 1: Grounding DINO detection
+            t0 = time.time()
             detections = self.detector.detect(image)
+            dino_ms = round((time.time() - t0) * 1000, 1)
 
-            category_counts: Dict[str, int] = {}
+            # Stage 2: SAM2 segmentation
+            segments = []
+            segment_summary = {}
+            sam2_ms = 0.0
+            if sam2_available and detections:
+                t1 = time.time()
+                segments = self.segmentor.segment(
+                    image, detections,
+                    drone_altitude_m=self.drone_altitude_m,
+                )
+                sam2_ms = round((time.time() - t1) * 1000, 1)
+                segment_summary = build_segment_summary(segments)
+
+            inf_ms = dino_ms + sam2_ms
+
+            cat_counts: Dict[str, int] = {}
+            cat_confs: Dict[str, float] = {}
             for det in detections:
-                category_counts[det.category] = category_counts.get(det.category, 0) + 1
+                cat_counts[det.category] = cat_counts.get(det.category, 0) + 1
+                if det.confidence > cat_confs.get(det.category, 0):
+                    cat_confs[det.category] = det.confidence
 
-            progress_score = compute_progress_score(category_counts)
-            stage = classify_stage(category_counts)
+            phase_id, phase_conf, _ = classify_phase(cat_confs)
+
+            # Use area-based progress if SAM2 available, else count-based
+            if segments:
+                progress = compute_area_progress_score(segments)
+            else:
+                progress = compute_progress_score(cat_counts)
 
             result = FrameResult(
+                video_id=meta["video_id"],
                 video_name=meta["video_name"],
                 frame_index=meta["frame_index"],
                 timestamp_sec=meta["timestamp_sec"],
+                chainage_km=meta["chainage_km"],
                 frame_path=meta["frame_path"],
                 detections=detections,
-                progress_score=progress_score,
-                stage=stage,
-                category_counts=category_counts,
+                progress_score=progress,
+                phase_id=phase_id,
+                phase_name=PHASES[phase_id]["name"],
+                phase_confidence=phase_conf,
+                category_counts=cat_counts,
+                category_confidences=cat_confs,
+                inference_ms=inf_ms,
             )
             results.append(result)
 
-            # Save annotated frame
-            annotated = annotate_frame(image, result)
+            # Annotated frame with SAM2 masks
             ann_dir = self.annotated_dir / meta["video_name"]
             ann_dir.mkdir(exist_ok=True)
-            ann_path = ann_dir / f"ann_{Path(meta['frame_path']).name}"
-            cv2.imwrite(str(ann_path), annotated)
+            if segments:
+                ann = draw_masks(image, segments, alpha=0.40)
+                ann = annotate_frame(ann, result)
+            else:
+                ann = annotate_frame(image, result)
+            cv2.imwrite(str(ann_dir / f"ann_{Path(meta['frame_path']).name}"), ann)
+
+            log.info(f"    DINO={len(detections)} dets/{dino_ms:.0f}ms | SAM2={'on' if segments else 'off'} | progress={progress}%")
 
         return results
 
-    def _generate_report(self, results: List[FrameResult], run_id: str) -> Dict:
-        by_video: Dict[str, List[FrameResult]] = {}
-        for r in results:
-            by_video.setdefault(r.video_name, []).append(r)
+    def generate_report_excel(self, output_path: str = None) -> str:
+        """Export project-wide progress to Excel."""
+        try:
+            import openpyxl
+            from openpyxl.styles import PatternFill, Font, Alignment
+            from openpyxl.utils import get_column_letter
+        except ImportError:
+            log.error("openpyxl not installed. Run: pip install openpyxl")
+            return ""
 
-        videos_summary = []
-        for video_name, vresults in by_video.items():
-            scores = [r.progress_score for r in vresults]
-            stages = [r.stage for r in vresults]
-            all_cats: Dict[str, int] = {}
-            for r in vresults:
-                for cat, cnt in r.category_counts.items():
-                    all_cats[cat] = all_cats.get(cat, 0) + cnt
+        wb = openpyxl.Workbook()
 
-            videos_summary.append({
-                "video_name": video_name,
-                "total_frames": len(vresults),
-                "avg_progress_score": round(np.mean(scores), 2),
-                "max_progress_score": round(np.max(scores), 2),
-                "final_stage": stages[-1] if stages else "unknown",
-                "dominant_stage": max(set(stages), key=stages.count),
-                "category_totals": dict(sorted(all_cats.items(), key=lambda x: -x[1])),
-                "frame_timeline": [
-                    {
-                        "frame_index": r.frame_index,
-                        "timestamp_sec": r.timestamp_sec,
-                        "stage": r.stage,
-                        "progress_score": r.progress_score,
-                        "categories": list(r.category_counts.keys()),
-                    }
-                    for r in vresults
-                ],
-            })
+        # Sheet 1 — Section Progress
+        ws = wb.active
+        ws.title = "Section Progress"
+        headers = ["Section ID", "Chainage (km)", "Survey Date",
+                   "Phase", "Progress (%)", "Dominant Categories",
+                   "Frame Count", "Avg Confidence", "GPS Lat", "GPS Lon"]
+        ws.append(headers)
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+            cell.fill = PatternFill("solid", fgColor="1F3864")
+            cell.font = Font(bold=True, color="FFFFFF")
 
-        return {
-            "run_id": run_id,
-            "generated_at": datetime.now().isoformat(),
-            "total_videos": len(by_video),
-            "total_frames_processed": len(results),
-            "videos": videos_summary,
-            "detection_prompts": RAILWAY_PROMPTS,
-        }
-
-    def _save_timeline_csv(self, results: List[FrameResult], path: Path):
-        import csv
-        with open(path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=[
-                "video", "frame_index", "timestamp_sec", "stage",
-                "progress_score", "categories"
+        color_map = {1:"6B7280", 2:"F59E0B", 3:"06B6D4", 4:"3B82F6", 5:"22C55E"}
+        for row in db.get_section_progress_all():
+            cats = json.loads(row["dominant_categories"]) if row["dominant_categories"] else []
+            ws.append([
+                row["section_id"], row["chainage_km"], row["survey_date"],
+                f"Phase {row['phase_id']}: {row['phase_name']}",
+                row["progress_score"], ", ".join(cats),
+                row["frame_count"], row["avg_confidence"],
+                row.get("gps_lat", ""), row.get("gps_lon", ""),
             ])
-            writer.writeheader()
-            for r in results:
-                writer.writerow({
-                    "video": r.video_name,
-                    "frame_index": r.frame_index,
-                    "timestamp_sec": r.timestamp_sec,
-                    "stage": r.stage,
-                    "progress_score": r.progress_score,
-                    "categories": "|".join(sorted(r.category_counts.keys())),
-                })
+            # Color by phase
+            fill_color = color_map.get(row["phase_id"], "EEEEEE")
+            for c in ws[ws.max_row]:
+                c.fill = PatternFill("solid", fgColor=fill_color + "40")
 
+        for i, _ in enumerate(headers, 1):
+            ws.column_dimensions[get_column_letter(i)].width = 18
 
-# ─────────────────────────────────────────────
-# Entry point
-# ─────────────────────────────────────────────
-def main():
-    parser = argparse.ArgumentParser(description="Railway Construction Monitoring Pipeline")
-    parser.add_argument("videos", nargs="+", help="Paths to input video files")
-    parser.add_argument("--output-dir", default="./railway_output", help="Output directory")
-    parser.add_argument("--fps", type=float, default=1.0, help="Frame extraction rate (per second)")
-    parser.add_argument("--max-frames", type=int, default=150, help="Max frames per video")
-    parser.add_argument("--box-threshold", type=float, default=0.30)
-    parser.add_argument("--text-threshold", type=float, default=0.25)
-    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
-    parser.add_argument("--backend", default="transformers", choices=["transformers", "groundingdino"])
-    parser.add_argument("--dino-config", help="Path to Grounding DINO config (official backend)")
-    parser.add_argument("--dino-checkpoint", help="Path to checkpoint .pth (official backend)")
-    args = parser.parse_args()
+        # Sheet 2 — Temporal Comparison
+        ws2 = wb.create_sheet("Temporal Comparison")
+        ws2.append(["Section", "Chainage", "Date From", "Date To",
+                    "Score From", "Score To", "Progress Delta", "Stalled?"])
+        for cell in ws2[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="1F3864")
+        dates = db.get_survey_dates()
+        for i in range(len(dates) - 1):
+            for row in db.get_temporal_comparison(dates[i], dates[i+1]):
+                ws2.append([
+                    row["section_id"], row["chainage_km"],
+                    row["date_from"], row["date_to"],
+                    row["score_from"], row["score_to"],
+                    round(row["progress_delta"], 2),
+                    "YES" if row["stalled"] else "No",
+                ])
+                if row["stalled"]:
+                    for c in ws2[ws2.max_row]:
+                        c.fill = PatternFill("solid", fgColor="FFCCCC")
 
-    config = {
-        "output_dir": args.output_dir,
-        "extraction_fps": args.fps,
-        "max_frames": args.max_frames,
-        "box_threshold": args.box_threshold,
-        "text_threshold": args.text_threshold,
-        "device": args.device,
-        "backend": args.backend,
-        "resize": [1280, 720],
-        "dino_config": args.dino_config,
-        "dino_checkpoint": args.dino_checkpoint,
-    }
+        for i in range(1, 9):
+            ws2.column_dimensions[get_column_letter(i)].width = 16
 
-    pipeline = RailwayMonitoringPipeline(config)
-    report = pipeline.run(args.videos)
+        # Sheet 3 — Summary
+        ws3 = wb.create_sheet("Summary")
+        summary = db.get_project_summary()
+        for k, v in summary.items():
+            ws3.append([k.replace("_", " ").title(), v])
 
-    print("\n" + "="*60)
-    print("SUMMARY")
-    print("="*60)
-    for v in report["videos"]:
-        print(f"\nVideo: {v['video_name']}")
-        print(f"  Frames processed : {v['total_frames']}")
-        print(f"  Avg progress score: {v['avg_progress_score']}%")
-        print(f"  Final stage       : {v['final_stage']}")
-        print(f"  Top categories    : {list(v['category_totals'].keys())[:5]}")
-
-
-if __name__ == "__main__":
-    main()
+        path = output_path or str(self.reports_dir / f"railway_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx")
+        wb.save(path)
+        log.info(f"Excel report → {path}")
+        return path
